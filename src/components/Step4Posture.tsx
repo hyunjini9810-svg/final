@@ -21,6 +21,7 @@ interface Step4PostureProps {
 type AutoStage = 'aligning' | 'stabilizing' | 'countdown' | 'captured';
 
 const STABILIZE_MS = 1200; // 흔들림 방지를 위한 연속 전신 인식 유지 시간 (1.2초)
+const DEBUG_LOG_INTERVAL_MS = 1000; // 프레임 루프 콘솔 로그 출력 주기
 
 export default function Step4Posture({
   student,
@@ -31,22 +32,31 @@ export default function Step4Posture({
 }: Step4PostureProps) {
   const webcamRef = useRef<Webcam>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  // MoveNet 인스턴스와 로딩 Promise를 ref로 유지해 중복 생성/참조 유실 방지
   const detectorRef = useRef<poseDetection.PoseDetector | null>(null);
+  const detectorPromiseRef = useRef<Promise<poseDetection.PoseDetector | null> | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
   const rafRef = useRef<number | null>(null);
   const countdownIntervalRef = useRef<number | null>(null);
   const latestKeypointsRef = useRef<poseDetection.Keypoint[] | null>(null);
-  const postureRef = useRef<PostureState>(posture);
-  useEffect(() => {
-    postureRef.current = posture;
-  }, [posture]);
 
-  // 연속 안정 인식 시작 시각 및 중복 촬영 방지 락
+  // 최신 props/상태를 루프 및 타이머 콜백에서 안정적으로 참조하기 위한 ref
+  const postureRef = useRef<PostureState>(posture);
+  const onChangeRef = useRef(onChange);
+  const autoEnabledRef = useRef<boolean>(true);
+
+  // 연속 안정 인식 시작 시각, 중복 촬영 방지 락, 프레임별 불필요한 리렌더 방지용 ref
   const stableSinceRef = useRef<number | null>(null);
   const captureLockRef = useRef<boolean>(false);
+  const lastStageRef = useRef<AutoStage>('aligning');
+  const lastGuidanceRef = useRef<string>('자세를 맞춰주세요');
+  const lastDebugLogAtRef = useRef<number>(0);
 
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
-  const [webcamKey, setWebcamKey] = useState(0); // 스트림 끊김 시 Webcam 재마운트용 key
+  const [webcamKey, setWebcamKey] = useState(0); // 스트림 끊김 시에만 Webcam 재마운트
   const [modelStatus, setModelStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [cameraError, setCameraError] = useState<string>('');
   const [captureWarning, setCaptureWarning] = useState<string>('');
@@ -56,43 +66,133 @@ export default function Step4Posture({
   const [guidanceText, setGuidanceText] = useState<string>('자세를 맞춰주세요');
   const [countdown, setCountdown] = useState<number | null>(null);
 
-  const currentCapture = mode === 'front' ? posture.front : posture.side;
+  useEffect(() => {
+    postureRef.current = posture;
+  }, [posture]);
 
-  // 실행 중인 카운트다운 및 인식 루프를 안전하게 중단하는 헬퍼
-  const stopDetectionAndTimers = useCallback(() => {
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useEffect(() => {
+    autoEnabledRef.current = autoEnabled;
+  }, [autoEnabled]);
+
+  const currentCapture = mode === 'front' ? posture.front : posture.side;
+  const shouldDetect = cameraOn && cameraReady && modelStatus === 'ready' && currentCapture === null;
+
+  const updateGuidanceIfChanged = useCallback((nextStage: AutoStage, nextText: string) => {
+    if (lastStageRef.current !== nextStage) {
+      lastStageRef.current = nextStage;
+      setAutoStage(nextStage);
+    }
+    if (lastGuidanceRef.current !== nextText) {
+      lastGuidanceRef.current = nextText;
+      setGuidanceText(nextText);
+    }
+  }, []);
+
+  // rAF 인식 루프만 안전하게 중단 (카운트다운 타이머와 분리)
+  const stopDetectionLoop = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    stableSinceRef.current = null;
+  }, []);
+
+  const stopCountdownTimer = useCallback(() => {
     if (countdownIntervalRef.current !== null) {
       window.clearInterval(countdownIntervalRef.current);
       countdownIntervalRef.current = null;
     }
-    stableSinceRef.current = null;
   }, []);
 
-  // TensorFlow.js MoveNet 포즈 감지기 초기화
-  const initDetector = useCallback(async () => {
+  const stopDetectionAndTimers = useCallback(() => {
+    stopDetectionLoop();
+    stopCountdownTimer();
+  }, [stopCountdownTimer, stopDetectionLoop]);
+
+  // 오버레이 캔버스 지우기
+  const clearOverlayCanvas = useCallback(() => {
+    const canvas = overlayCanvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (canvas && ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }, []);
+
+  // TensorFlow.js MoveNet 포즈 감지기 단일 초기화 (중복 생성 방지)
+  const initDetector = useCallback(async (): Promise<poseDetection.PoseDetector | null> => {
     if (detectorRef.current) {
       setModelStatus('ready');
       return detectorRef.current;
     }
-    try {
-      await tf.ready();
-      const detector = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, {
-        modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
-      });
-      detectorRef.current = detector;
-      setModelStatus('ready');
-      return detector;
-    } catch (err) {
-      console.error('MoveNet load error:', err);
-      setModelStatus('error');
-      setCameraError(
-        'AI 자세 분석 모델을 불러오지 못했어요. 인터넷 연결을 확인하거나 [건너뛰기] 버튼을 눌러 주세요!'
-      );
-      return null;
+    if (detectorPromiseRef.current) {
+      return detectorPromiseRef.current;
     }
+
+    setModelStatus('loading');
+    const loadPromise = (async () => {
+      try {
+        console.log('[PoseDebug] 1. TensorFlow.js 및 MoveNet 모델 로드 시작...');
+        await tf.ready();
+        const detector = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, {
+          modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
+        });
+
+        if (!isMountedRef.current) {
+          detector.dispose();
+          return null;
+        }
+
+        detectorRef.current = detector;
+        setModelStatus('ready');
+        console.log('[PoseDebug] 1. pose-detection 모델 로드 완료:', {
+          backend: tf.getBackend(),
+          model: 'MoveNet SINGLEPOSE_LIGHTNING',
+        });
+        return detector;
+      } catch (err) {
+        console.error('[PoseDebug] MoveNet load error:', err);
+        if (isMountedRef.current) {
+          setModelStatus('error');
+          setCameraError(
+            'AI 자세 분석 모델을 불러오지 못했어요. 인터넷 연결을 확인하거나 [건너뛰기] 버튼을 눌러 주세요!'
+          );
+        }
+        return null;
+      } finally {
+        detectorPromiseRef.current = null;
+      }
+    })();
+
+    detectorPromiseRef.current = loadPromise;
+    return loadPromise;
+  }, []);
+
+  // video 엘리먼트가 실제 프레임을 디코딩할 수 있는지 검증 (HAVE_CURRENT_DATA=2 이상 & 크기 > 0)
+  const syncVideoReadyState = useCallback((source: string): boolean => {
+    const video = webcamRef.current?.video;
+    if (!video) {
+      console.log(`[PoseDebug] 3. video.readyState 확인 (${source}): video element 없음`);
+      return false;
+    }
+    const isReady =
+      video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      video.videoWidth > 0 &&
+      video.videoHeight > 0;
+    console.log(`[PoseDebug] 3. video.readyState 값 (${source}):`, {
+      readyState: video.readyState,
+      haveEnoughData: video.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA,
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      isReady,
+    });
+    if (isReady) {
+      setCameraReady(true);
+    }
+    return isReady;
   }, []);
 
   // 실제 프레임 캡처 + 관절 오버레이 + 자세 분석 저장
@@ -103,8 +203,13 @@ export default function Step4Posture({
       setCaptureWarning('');
 
       const video = webcamRef.current?.video;
-      if (!video || video.readyState < 2) {
+      if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0) {
+        console.warn('[PoseDebug] 캡처 중단 - video.readyState 미준비:', {
+          readyState: video?.readyState ?? null,
+          videoWidth: video?.videoWidth ?? 0,
+        });
         captureLockRef.current = false;
+        updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
         setCaptureWarning('카메라 화면이 아직 준비되지 않았어요. 잠시 후 다시 시도해 주세요!');
         return;
       }
@@ -114,15 +219,16 @@ export default function Step4Posture({
         try {
           const poses = await detectorRef.current.estimatePoses(video, { flipHorizontal: false });
           keypoints = poses[0]?.keypoints ?? null;
-        } catch {
+          console.log('[PoseDebug] 4. 수동/직전 estimatePoses 호출 결과:', keypoints);
+        } catch (err) {
+          console.error('[PoseDebug] 캡처 중 estimatePoses 오류:', err);
           keypoints = null;
         }
       }
 
       if (!keypoints) {
         captureLockRef.current = false;
-        setAutoStage('aligning');
-        setGuidanceText('자세를 맞춰주세요');
+        updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
         setCaptureWarning(
           '전신이 화면에 잘 보이지 않았어요! 머리부터 발목까지 나오게 서서 다시 시도해 주세요.'
         );
@@ -140,42 +246,39 @@ export default function Step4Posture({
 
       ctx.drawImage(video, 0, 0, snap.width, snap.height);
       drawPoseOnCanvas(ctx, keypoints);
-      const dataUrl = snap.toDataURL('image/png');
+      // sessionStorage 용량 효율화를 위해 JPEG 포맷 사용 (파일 저장/외부 전송 없음)
+      const dataUrl = snap.toDataURL('image/jpeg', 0.85);
 
       const latestPosture = postureRef.current;
       if (targetMode === 'front') {
         const frontRes = analyzeFrontPose(keypoints, dataUrl);
         if (!frontRes) {
           captureLockRef.current = false;
-          setAutoStage('aligning');
-          setGuidanceText('자세를 맞춰주세요');
+          updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
           setCaptureWarning(
             '정면의 어깨와 골반이 모두 보이도록 정면을 향해 서서 다시 촬영해 주세요!'
           );
           return;
         }
-        onChange({ ...latestPosture, skipped: false, front: frontRes });
+        onChangeRef.current({ ...latestPosture, skipped: false, front: frontRes });
       } else {
         const sideRes = analyzeSidePose(keypoints, dataUrl);
         if (!sideRes) {
           captureLockRef.current = false;
-          setAutoStage('aligning');
-          setGuidanceText('자세를 맞춰주세요');
+          updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
           setCaptureWarning(
             '옆모습의 귀·어깨·골반이 모두 보이도록 옆으로 서서 다시 촬영해 주세요!'
           );
           return;
         }
-        onChange({ ...latestPosture, skipped: false, side: sideRes });
+        onChangeRef.current({ ...latestPosture, skipped: false, side: sideRes });
       }
 
-      setAutoStage('captured');
-      setGuidanceText('촬영 완료! 결과를 확인해 보세요');
+      updateGuidanceIfChanged('captured', '촬영 완료! 결과를 확인해 보세요');
       setCountdown(null);
-      setCameraReady(false);
       captureLockRef.current = false;
     },
-    [onChange, stopDetectionAndTimers]
+    [stopDetectionAndTimers, updateGuidanceIfChanged]
   );
 
   // 3, 2, 1 카운트다운 후 촬영 실행 (자동/수동 공용)
@@ -183,10 +286,10 @@ export default function Step4Posture({
     (targetMode: 'front' | 'side') => {
       if (captureLockRef.current) return;
       captureLockRef.current = true;
-      stopDetectionAndTimers();
+      stopDetectionLoop();
+      stopCountdownTimer();
 
-      setAutoStage('countdown');
-      setGuidanceText('곧 촬영해요! 움직이지 마세요');
+      updateGuidanceIfChanged('countdown', '곧 촬영해요! 움직이지 마세요');
       setCountdown(3);
       let left = 3;
 
@@ -195,33 +298,39 @@ export default function Step4Posture({
         if (left > 0) {
           setCountdown(left);
         } else {
-          if (countdownIntervalRef.current !== null) {
-            window.clearInterval(countdownIntervalRef.current);
-            countdownIntervalRef.current = null;
-          }
+          stopCountdownTimer();
           setCountdown(null);
           void captureFrameAndAnalyze(targetMode);
         }
       }, 1000);
     },
-    [captureFrameAndAnalyze, stopDetectionAndTimers]
+    [captureFrameAndAnalyze, stopCountdownTimer, stopDetectionLoop, updateGuidanceIfChanged]
   );
 
+  const startCountdownCaptureRef = useRef(startCountdownCapture);
+  useEffect(() => {
+    startCountdownCaptureRef.current = startCountdownCapture;
+  }, [startCountdownCapture]);
+
   /**
-   * [버그 수정 1 - 자동 촬영 인식 루프]
-   * 기존에는 수동 버튼 클릭 시에만 estimatePoses 결과를 사용했고, 전신 keypoint 신뢰도와
-   * 화면 범위, 연속 안정 인식 시간 검증이 없었습니다.
-   * 이제 currentCapture === null(아직 미촬영)이고 카메라가 켜진 동안 매 프레임 전신 관절을 검사해
-   * 1.2초 연속 안정 인식 시 자동으로 3-2-1 카운트다운 촬영 후 루프를 즉시 중단합니다.
+   * [pose-detection 인식 루프]
+   * - shouldDetect(cameraOn && cameraReady && modelStatus==='ready' && currentCapture===null)일 때만 실행
+   * - onChange 등 부모 콜백 참조 변경으로 인한 루프/카운트다운 중단을 막기 위해 ref 기반으로 동작
+   * - cleanup에서는 rAF만 취소하여 진행 중인 카운트다운 setInterval을 끊지 않음
    */
   useEffect(() => {
-    if (!cameraOn || !cameraReady || currentCapture !== null) {
+    if (!shouldDetect) {
       return;
     }
 
     let active = true;
     captureLockRef.current = false;
     stableSinceRef.current = null;
+    latestKeypointsRef.current = null;
+
+    // 정면↔측면 전환 또는 재촬영 시작 시 이전 cropRegion 및 스무딩 필터 타임스탬프 초기화
+    detectorRef.current?.reset();
+    console.log(`[PoseDebug] 인식 루프 시작 (mode=${mode})`);
 
     const runLoop = async () => {
       if (!active || captureLockRef.current) return;
@@ -229,10 +338,28 @@ export default function Step4Posture({
       const video = webcamRef.current?.video;
       const canvas = overlayCanvasRef.current;
       const detector = detectorRef.current;
+      const now = performance.now();
+      const shouldLogThisTick = now - lastDebugLogAtRef.current >= DEBUG_LOG_INTERVAL_MS;
 
-      if (video && canvas && video.readyState >= 2) {
-        const vw = video.videoWidth || 640;
-        const vh = video.videoHeight || 480;
+      if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0 || video.videoHeight === 0) {
+        if (shouldLogThisTick) {
+          lastDebugLogAtRef.current = now;
+          console.log('[PoseDebug] 3. video.readyState 대기 중:', {
+            hasVideo: Boolean(video),
+            readyState: video?.readyState ?? null,
+            videoWidth: video?.videoWidth ?? 0,
+            videoHeight: video?.videoHeight ?? 0,
+          });
+        }
+        if (active && !captureLockRef.current) {
+          rafRef.current = requestAnimationFrame(runLoop);
+        }
+        return;
+      }
+
+      if (canvas && detector) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
         if (canvas.width !== vw || canvas.height !== vh) {
           canvas.width = vw;
           canvas.height = vh;
@@ -242,47 +369,67 @@ export default function Step4Posture({
         if (ctx) {
           ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-          if (detector) {
-            try {
-              const poses = await detector.estimatePoses(video, { flipHorizontal: false });
-              if (!active || captureLockRef.current) return;
+          try {
+            const poses = await detector.estimatePoses(video, { flipHorizontal: false });
+            if (!active || captureLockRef.current) return;
 
-              if (poses.length > 0 && poses[0].keypoints.length > 0) {
-                const kps = poses[0].keypoints;
-                latestKeypointsRef.current = kps;
-                drawPoseOnCanvas(ctx, kps);
+            if (poses.length > 0 && poses[0].keypoints.length > 0) {
+              const kps = poses[0].keypoints;
+              latestKeypointsRef.current = kps;
+              drawPoseOnCanvas(ctx, kps);
 
-                const check = checkFullBodyKeypoints(kps, mode, vw, vh);
-                if (check.valid) {
-                  if (autoEnabled) {
-                    const now = performance.now();
-                    if (stableSinceRef.current === null) {
-                      stableSinceRef.current = now;
-                      setAutoStage('stabilizing');
-                      setGuidanceText('인식 중... 자세를 잠시 유지해 주세요!');
-                    } else if (now - stableSinceRef.current >= STABILIZE_MS) {
-                      // 1.2초 연속 안정 인식 완료 -> 카운트다운 시작 및 루프 정지
-                      startCountdownCapture(mode);
-                      return;
-                    }
-                  } else {
-                    setAutoStage('stabilizing');
-                    setGuidanceText('✅ 전신 인식 완료! 아래 촬영 버튼을 눌러 주세요');
+              const check = checkFullBodyKeypoints(kps, mode, vw, vh);
+
+              if (shouldLogThisTick) {
+                lastDebugLogAtRef.current = now;
+                console.log('[PoseDebug] 3. video.readyState:', video.readyState, `(${vw}x${vh})`);
+                console.log(
+                  '[PoseDebug] 4. estimatePoses 결과 keypoints:',
+                  kps.map((k) => ({
+                    name: k.name,
+                    score: Math.round((k.score ?? 0) * 100) / 100,
+                    x: Math.round(k.x),
+                    y: Math.round(k.y),
+                  }))
+                );
+                console.log('[PoseDebug] 5. 자동 촬영 조건 충족 여부:', {
+                  mode,
+                  valid: check.valid,
+                  failedKeypoints: check.failedKeypoints,
+                });
+              }
+
+              if (check.valid) {
+                if (autoEnabledRef.current) {
+                  const frameNow = performance.now();
+                  if (stableSinceRef.current === null) {
+                    stableSinceRef.current = frameNow;
+                    updateGuidanceIfChanged('stabilizing', '인식 중... 자세를 잠시 유지해 주세요!');
+                  } else if (frameNow - stableSinceRef.current >= STABILIZE_MS) {
+                    console.log(`[PoseDebug] 5. 전신 안정 인식 완료 (${STABILIZE_MS}ms) -> 카운트다운 시작!`);
+                    startCountdownCaptureRef.current(mode);
+                    return;
                   }
                 } else {
-                  stableSinceRef.current = null;
-                  setAutoStage('aligning');
-                  setGuidanceText(`자세를 맞춰주세요 (${check.reason})`);
+                  updateGuidanceIfChanged('stabilizing', '✅ 전신 인식 완료! 아래 촬영 버튼을 눌러 주세요');
                 }
               } else {
-                latestKeypointsRef.current = null;
                 stableSinceRef.current = null;
-                setAutoStage('aligning');
-                setGuidanceText('자세를 맞춰주세요 (가이드 선 안에 서 주세요)');
+                updateGuidanceIfChanged('aligning', `자세를 맞춰주세요 (${check.reason})`);
               }
-            } catch {
-              // 일시적 프레임 분석 오류 무시
+            } else {
+              latestKeypointsRef.current = null;
+              stableSinceRef.current = null;
+              if (shouldLogThisTick) {
+                lastDebugLogAtRef.current = now;
+                console.log('[PoseDebug] 3. video.readyState:', video.readyState, `(${vw}x${vh})`);
+                console.log('[PoseDebug] 4. estimatePoses 결과: keypoints 없음 (poses 비어 있음)');
+                console.log('[PoseDebug] 5. 자동 촬영 조건 충족 여부: false (사람 미검출)');
+              }
+              updateGuidanceIfChanged('aligning', '자세를 맞춰주세요 (가이드 선 안에 서 주세요)');
             }
+          } catch (err) {
+            console.error('[PoseDebug] estimatePoses 프레임 오류:', err);
           }
         }
       }
@@ -296,81 +443,75 @@ export default function Step4Posture({
 
     return () => {
       active = false;
-      stopDetectionAndTimers();
+      stopDetectionLoop();
+      clearOverlayCanvas();
+      console.log(`[PoseDebug] 인식 루프 중단 (mode=${mode})`);
     };
-  }, [
-    cameraOn,
-    cameraReady,
-    currentCapture,
-    mode,
-    autoEnabled,
-    startCountdownCapture,
-    stopDetectionAndTimers,
-  ]);
+  }, [shouldDetect, mode, stopDetectionLoop, clearOverlayCanvas, updateGuidanceIfChanged]);
 
-  // 컴포넌트 언마운트 시 감지기 정리
+  // 컴포넌트 최종 언마운트 시에만 감지기/스트림/타이머 정리
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       stopDetectionAndTimers();
-      detectorRef.current?.dispose();
-      detectorRef.current = null;
+      if (detectorRef.current) {
+        detectorRef.current.dispose();
+        detectorRef.current = null;
+      }
+      console.log('[PoseDebug] Step4Posture 언마운트 - 모델 및 타이머 정리');
     };
   }, [stopDetectionAndTimers]);
 
-  /**
-   * [버그 수정 2 - 재촬영 버튼 버그 해결]
-   * 기존 원인:
-   * 1) "다시 찍기" 버튼이 setMode()만 호출하고 posture.front / posture.side 상태를 null로 초기화하지 않아
-   *    기존 촬영 이미지가 그대로 남아 있었음.
-   * 2) 메인 뷰가 촬영 후에도 <Webcam>과 촬영 이미지 간 조건부 전환이 없고, 스트림 끊김 시 재연결 로직이 없었음.
-   * 해결:
-   * - 해당 방향의 state를 null로 비워 <img /> 대신 <Webcam />이 다시 렌더링되도록 수정.
-   * - 스트림이 비활성화/중단된 경우 webcamKey를 올려 <Webcam>을 새로 마운트하고 카메라·인식 루프를 재시작함.
-   */
+  // 현재 Webcam의 MediaStream 트랙이 살아 있는지 확인하는 헬퍼
+  const hasLiveCameraStream = useCallback((): boolean => {
+    const stream = webcamRef.current?.stream;
+    const video = webcamRef.current?.video;
+    const liveTrack = Boolean(stream) && stream!.getVideoTracks().some((t) => t.readyState === 'live');
+    const videoHasFrames = Boolean(video) && video!.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    return liveTrack && videoHasFrames;
+  }, []);
+
+  // 재촬영 버튼: 기존 캡처 null 초기화 + 살아있는 스트림 재사용(없을 때만 재연결)
   const handleRetake = (targetMode: 'front' | 'side') => {
     stopDetectionAndTimers();
     captureLockRef.current = false;
     latestKeypointsRef.current = null;
+    clearOverlayCanvas();
 
     setCaptureWarning('');
     setCameraError('');
     setCountdown(null);
-    setAutoStage('aligning');
-    setGuidanceText('자세를 맞춰주세요');
+    updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
     setMode(targetMode);
 
-    // 1) 기존 캡처 이미지를 state에서 null로 초기화 -> 조건부 렌더링으로 웹캠 화면 복귀
-    onChange({
-      ...posture,
+    onChangeRef.current({
+      ...postureRef.current,
       skipped: false,
       [targetMode]: null,
     });
 
-    // 2) 웹캠이 꺼져 있거나 MediaStream 트랙이 중단되었으면 다시 켜고 재마운트
-    const stream = webcamRef.current?.stream;
-    const hasLiveTrack =
-      Boolean(stream) && stream!.getVideoTracks().some((t) => t.readyState === 'live');
+    const streamAlive = hasLiveCameraStream();
+    console.log('[PoseDebug] 재촬영 요청:', { targetMode, cameraOn, streamAlive });
 
-    if (!cameraOn || !hasLiveTrack) {
+    if (!cameraOn || !streamAlive) {
       setCameraReady(false);
       setCameraOn(true);
       setWebcamKey((k) => k + 1);
-      if (!detectorRef.current) {
-        setModelStatus('loading');
-      }
       void initDetector();
     } else {
-      // 스트림이 살아 있으면 바로 ready 유지 -> useEffect가 즉시 인식 루프 재시작
+      detectorRef.current?.reset();
       setCameraReady(true);
+      if (!detectorRef.current) {
+        void initDetector();
+      }
     }
   };
 
   const handleTurnOnCamera = () => {
     setCameraError('');
     setCaptureWarning('');
-    setAutoStage('aligning');
-    setGuidanceText('자세를 맞춰주세요');
-    if (!detectorRef.current) setModelStatus('loading');
+    updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
     setCameraReady(false);
     setCameraOn(true);
     setWebcamKey((k) => k + 1);
@@ -380,14 +521,21 @@ export default function Step4Posture({
   const handleTurnOffCamera = () => {
     stopDetectionAndTimers();
     captureLockRef.current = false;
+    latestKeypointsRef.current = null;
+    clearOverlayCanvas();
     setCountdown(null);
+    const stream = webcamRef.current?.stream;
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+      console.log('[PoseDebug] 2. getUserMedia 스트림 정지 (사용자/단계 이동)');
+    }
     setCameraOn(false);
     setCameraReady(false);
   };
 
   const handleSkip = () => {
     handleTurnOffCamera();
-    onChange({ ...posture, skipped: true });
+    onChangeRef.current({ ...postureRef.current, skipped: true });
     onNext();
   };
 
@@ -406,14 +554,27 @@ export default function Step4Posture({
     if (nextMode === mode) return;
     stopDetectionAndTimers();
     captureLockRef.current = false;
+    latestKeypointsRef.current = null;
+    clearOverlayCanvas();
     setCountdown(null);
     setCaptureWarning('');
-    setAutoStage('aligning');
-    setGuidanceText('자세를 맞춰주세요');
-    if (cameraOn && !posture[nextMode]) {
-      setCameraReady(false);
-      setWebcamKey((k) => k + 1);
+    updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
+
+    if (cameraOn && !postureRef.current[nextMode]) {
+      const streamAlive = hasLiveCameraStream();
+      console.log('[PoseDebug] 모드 전환:', { nextMode, streamAlive });
+      if (streamAlive) {
+        detectorRef.current?.reset();
+        setCameraReady(true);
+      } else {
+        setCameraReady(false);
+        setWebcamKey((k) => k + 1);
+      }
+      if (!detectorRef.current) {
+        void initDetector();
+      }
     }
+
     setMode(nextMode);
   };
 
@@ -480,22 +641,16 @@ export default function Step4Posture({
         </div>
       )}
 
-      {/* 메인 스테이지: 촬영 완료 시 캡처 이미지(<img>) 표시, 미촬영 시 <Webcam> + AI 오버레이 표시 */}
+      {/* 메인 스테이지: cameraOn 동안 <Webcam>을 유지해 스트림 끊김을 막고, 촬영 완료 시 <img> 레이어로 덮어 표시 */}
       <div className="relative mx-auto w-full max-w-2xl aspect-[4/3] rounded-3xl overflow-hidden bg-slate-900 border-4 border-emerald-300 shadow-inner">
-        {currentCapture ? (
-          <>
-            <img
-              key={`captured-${mode}-${currentCapture.imageDataUrl.slice(-24)}`}
-              src={currentCapture.imageDataUrl}
-              alt={`${mode === 'front' ? '정면' : '옆모습'} 촬영 결과`}
-              className="absolute inset-0 w-full h-full object-cover"
-            />
-            <div className="absolute top-3 left-3 rounded-full bg-emerald-600/95 px-4 py-1.5 text-xs sm:text-sm font-extrabold text-white shadow">
-              ✅ {mode === 'front' ? '정면' : '옆모습'} 촬영 완료!
-            </div>
-          </>
-        ) : cameraOn ? (
-          <>
+        {cameraOn && (
+          <div
+            className={
+              currentCapture
+                ? 'absolute inset-0 invisible opacity-0 pointer-events-none'
+                : 'absolute inset-0'
+            }
+          >
             <Webcam
               key={`webcam-${webcamKey}`}
               ref={webcamRef}
@@ -504,14 +659,26 @@ export default function Step4Posture({
               forceScreenshotSourceSize={false}
               imageSmoothing
               mirrored={false}
-              screenshotFormat="image/png"
-              screenshotQuality={0.92}
-              videoConstraints={{ facingMode: 'user', width: 1280, height: 720 }}
-              onUserMedia={() => {
-                setCameraReady(true);
+              screenshotFormat="image/jpeg"
+              screenshotQuality={0.85}
+              videoConstraints={{ facingMode: 'user', width: { ideal: 960 }, height: { ideal: 720 } }}
+              onUserMedia={(stream) => {
+                const tracks = stream.getVideoTracks().map((t) => ({
+                  label: t.label,
+                  readyState: t.readyState,
+                }));
+                console.log('[PoseDebug] 2. getUserMedia 스트림 시작:', tracks);
                 setCameraError('');
+                syncVideoReadyState('onUserMedia');
               }}
-              onUserMediaError={() => {
+              onLoadedData={() => {
+                syncVideoReadyState('onLoadedData');
+              }}
+              onCanPlay={() => {
+                syncVideoReadyState('onCanPlay');
+              }}
+              onUserMediaError={(err) => {
+                console.error('[PoseDebug] getUserMedia 오류:', err);
                 setCameraOn(false);
                 setCameraReady(false);
                 setCameraError(
@@ -524,8 +691,22 @@ export default function Step4Posture({
               ref={overlayCanvasRef}
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             />
+          </div>
+        )}
+
+        {currentCapture ? (
+          <>
+            <img
+              key={`captured-${mode}-${currentCapture.imageDataUrl.slice(-24)}`}
+              src={currentCapture.imageDataUrl}
+              alt={`${mode === 'front' ? '정면' : '옆모습'} 촬영 결과`}
+              className="absolute inset-0 w-full h-full object-cover z-10"
+            />
+            <div className="absolute top-3 left-3 z-20 rounded-full bg-emerald-600/95 px-4 py-1.5 text-xs sm:text-sm font-extrabold text-white shadow">
+              ✅ {mode === 'front' ? '정면' : '옆모습'} 촬영 완료!
+            </div>
           </>
-        ) : (
+        ) : !cameraOn ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-white p-6">
             <span className="text-5xl mb-3" aria-hidden="true">🎥</span>
             <p className="text-lg font-extrabold">
@@ -535,7 +716,7 @@ export default function Step4Posture({
               카메라가 없다면 [건너뛰기]를 눌러도 다음 단계로 갈 수 있어요.
             </p>
           </div>
-        )}
+        ) : null}
 
         {/* 수직·수평 가이드라인 오버레이 (미촬영 + 웹캠 표시 중일 때만) */}
         {!currentCapture && (
@@ -557,7 +738,7 @@ export default function Step4Posture({
 
         {/* 카운트다운 3, 2, 1 오버레이 */}
         {countdown !== null && (
-          <div className="absolute inset-0 bg-slate-900/55 flex flex-col items-center justify-center z-10 pointer-events-none">
+          <div className="absolute inset-0 bg-slate-900/55 flex flex-col items-center justify-center z-20 pointer-events-none">
             <span className="text-8xl font-extrabold text-amber-300 font-display drop-shadow">
               {countdown}
             </span>
@@ -569,7 +750,7 @@ export default function Step4Posture({
 
         {/* 단계별 안내 상태 배지: 자세를 맞춰주세요 → 인식 중... → 3,2,1 → 촬영! */}
         <div
-          className={`absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full px-4 py-1.5 text-xs sm:text-sm font-extrabold text-white whitespace-nowrap shadow ${
+          className={`absolute bottom-3 left-1/2 -translate-x-1/2 z-20 rounded-full px-4 py-1.5 text-xs sm:text-sm font-extrabold text-white whitespace-nowrap shadow ${
             autoStage === 'countdown' || autoStage === 'captured'
               ? 'bg-emerald-600/95'
               : autoStage === 'stabilizing'
@@ -583,7 +764,9 @@ export default function Step4Posture({
               ? '카메라 대기 중'
               : modelStatus === 'loading'
                 ? '🤖 TensorFlow MoveNet 불러오는 중...'
-                : guidanceText}
+                : !cameraReady
+                  ? '📷 카메라 화면 준비 중...'
+                  : guidanceText}
         </div>
       </div>
 

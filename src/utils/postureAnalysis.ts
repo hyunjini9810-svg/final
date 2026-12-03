@@ -11,6 +11,12 @@ function findKp(keypoints: poseDetection.Keypoint[], name: string): poseDetectio
   return keypoints.find((k) => k.name === name);
 }
 
+export interface KeypointCheckFailure {
+  name: string;
+  score: number;
+  issue: 'missing' | 'low_score' | 'out_of_bounds';
+}
+
 /**
  * 자동 촬영을 위한 전신 관절(keypoint) 인식 검증
  * - 주요 관절의 신뢰도(score)가 MIN_POSE_CONFIDENCE(0.6) 이상이고
@@ -22,12 +28,23 @@ export function checkFullBodyKeypoints(
   frameWidth: number,
   frameHeight: number,
   minScore = MIN_POSE_CONFIDENCE
-): { valid: boolean; reason: string } {
-  const inBounds = (kp?: poseDetection.Keypoint): boolean => {
-    if (!kp || (kp.score ?? 0) < minScore) return false;
-    const mx = frameWidth * 0.02;
-    const my = frameHeight * 0.02;
-    return kp.x >= mx && kp.x <= frameWidth - mx && kp.y >= my && kp.y <= frameHeight - my;
+): { valid: boolean; reason: string; failedKeypoints: KeypointCheckFailure[] } {
+  const mx = frameWidth * 0.02;
+  const my = frameHeight * 0.02;
+
+  const inspectKp = (name: string): KeypointCheckFailure | null => {
+    const kp = findKp(keypoints, name);
+    if (!kp) {
+      return { name, score: 0, issue: 'missing' };
+    }
+    const score = kp.score ?? 0;
+    if (score < minScore) {
+      return { name, score: Math.round(score * 100) / 100, issue: 'low_score' };
+    }
+    if (kp.x < mx || kp.x > frameWidth - mx || kp.y < my || kp.y > frameHeight - my) {
+      return { name, score: Math.round(score * 100) / 100, issue: 'out_of_bounds' };
+    }
+    return null;
   };
 
   if (mode === 'front') {
@@ -42,26 +59,33 @@ export function checkFullBodyKeypoints(
       'left_ankle',
       'right_ankle',
     ];
-    const allOk = required.every((name) => inBounds(findKp(keypoints, name)));
-    return allOk
-      ? { valid: true, reason: '전신 관절이 모두 인식되었어요!' }
+    const failedKeypoints = required
+      .map(inspectKp)
+      .filter((item): item is KeypointCheckFailure => item !== null);
+    return failedKeypoints.length === 0
+      ? { valid: true, reason: '전신 관절이 모두 인식되었어요!', failedKeypoints: [] }
       : {
           valid: false,
           reason: '머리부터 발목까지 전신이 화면 안에 들어오도록 조금 뒤로 서 주세요.',
+          failedKeypoints,
         };
   }
 
+  const noseFail = inspectKp('nose');
   const leftChain = ['left_ear', 'left_shoulder', 'left_hip', 'left_knee', 'left_ankle'];
   const rightChain = ['right_ear', 'right_shoulder', 'right_hip', 'right_knee', 'right_ankle'];
-  const noseOk = inBounds(findKp(keypoints, 'nose'));
-  const leftOk = noseOk && leftChain.every((name) => inBounds(findKp(keypoints, name)));
-  const rightOk = noseOk && rightChain.every((name) => inBounds(findKp(keypoints, name)));
+  const leftFails = leftChain.map(inspectKp).filter((i): i is KeypointCheckFailure => i !== null);
+  const rightFails = rightChain.map(inspectKp).filter((i): i is KeypointCheckFailure => i !== null);
 
-  return leftOk || rightOk
-    ? { valid: true, reason: '옆모습 전신 관절이 모두 인식되었어요!' }
+  const chosenSideFails = leftFails.length <= rightFails.length ? leftFails : rightFails;
+  const failedKeypoints = noseFail ? [noseFail, ...chosenSideFails] : chosenSideFails;
+
+  return failedKeypoints.length === 0
+    ? { valid: true, reason: '옆모습 전신 관절이 모두 인식되었어요!', failedKeypoints: [] }
     : {
         valid: false,
         reason: '옆모습의 귀·어깨·골반·무릎·발목이 모두 보이도록 뒤로 서 주세요.',
+        failedKeypoints,
       };
 }
 

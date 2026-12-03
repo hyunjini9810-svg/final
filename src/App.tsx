@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Step1StudentInfo from './components/Step1StudentInfo';
 import Step2BodyBmi from './components/Step2BodyBmi';
 import Step3Paps from './components/Step3Paps';
@@ -50,11 +50,19 @@ export default function App() {
     saveSessionState(state);
   }, [state]);
 
-  const goToStep = (nextStep: StepNumber) => {
+  const goToStep = useCallback((nextStep: StepNumber) => {
     setState((prev) => ({ ...prev, currentStep: nextStep }));
     setMaxReachedStep((prevMax) => (nextStep > prevMax ? nextStep : prevMax));
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }, []);
+
+  const handlePapsChange = useCallback((paps: HealthAppState['paps']) => {
+    setState((prev) => ({ ...prev, paps }));
+  }, []);
+
+  const handlePostureChange = useCallback((posture: HealthAppState['posture']) => {
+    setState((prev) => ({ ...prev, posture }));
+  }, []);
 
   // 성별 변경 시 BMI 및 PAPS 등급 자동 재산정
   const handleStudentChange = (student: HealthAppState['student']) => {
@@ -207,7 +215,7 @@ export default function App() {
               student={state.student}
               bmiResult={state.body.bmiResult}
               paps={state.paps}
-              onChange={(paps) => setState((prev) => ({ ...prev, paps }))}
+              onChange={handlePapsChange}
               onPrev={() => goToStep(2)}
               onNext={() => goToStep(4)}
             />
@@ -217,7 +225,7 @@ export default function App() {
             <Step4Posture
               student={state.student}
               posture={state.posture}
-              onChange={(posture) => setState((prev) => ({ ...prev, posture }))}
+              onChange={handlePostureChange}
               onPrev={() => goToStep(3)}
               onNext={() => goToStep(5)}
             />
