@@ -1,13 +1,16 @@
 import type {
   BmiCategory,
   BmiResult,
+  ExerciseAreaId,
   Gender,
   PapsAreaId,
   PapsEvaluation,
   PapsRecords,
   PostureState,
   ScheduleDay,
+  ScheduledExercise,
 } from '../types/health';
+import { getExerciseById, getExercisesByArea } from './exercises';
 
 export const SCHOOL_INFO = {
   schoolName: '서울연가초등학교',
@@ -218,8 +221,8 @@ export const PAPS_AREAS: PapsAreaDef[] = [
             1: { min: 10.0, max: null },
             2: { min: 7.0, max: 9.9 },
             3: { min: 5.0, max: 6.9 },
-            4: { min: 0.1, max: 4.9 },
-            5: { min: null, max: 0 },
+            4: { min: 1.0, max: 4.9 },
+            5: { min: null, max: 0.9 },
           },
         },
       },
@@ -483,115 +486,150 @@ export function generateSeoul7330Schedule(
     bodyComp: '신체조성',
   };
 
-  const weakIds: PapsAreaId[] = [];
-  (['cardio', 'strength', 'flexibility', 'power'] as PapsAreaId[]).forEach((id) => {
-    const g = paps[id].evaluation?.grade;
-    if (g && g >= 4) weakIds.push(id);
-  });
-
-  // 약점 영역이 없으면 가장 점수가 낮은 1~2개 영역도 가볍게 보강 추천
-  if (weakIds.length === 0) {
-    const sorted = (['cardio', 'strength', 'flexibility', 'power'] as PapsAreaId[]).sort(
-      (a, b) => (paps[a].evaluation?.score ?? 20) - (paps[b].evaluation?.score ?? 20)
-    );
-    if ((paps[sorted[0]].evaluation?.score ?? 20) < 17) {
-      weakIds.push(sorted[0]);
+  // PAPS 4개 실기 영역을 등급(높은 숫자=낮은 등급) 내림차순, 점수 오름차순으로 정렬하여
+  // 가장 약한 1~2개 영역을 우선 보완 대상으로 선택
+  const rankedAreas = (['cardio', 'strength', 'flexibility', 'power'] as ExerciseAreaId[]).sort(
+    (a, b) => {
+      const ga = paps[a].evaluation?.grade ?? 3;
+      const gb = paps[b].evaluation?.grade ?? 3;
+      if (gb !== ga) return gb - ga;
+      const sa = paps[a].evaluation?.score ?? 12;
+      const sb = paps[b].evaluation?.score ?? 12;
+      return sa - sb;
     }
+  );
+
+  // 4~5등급 영역이 있으면 최대 2개, 모두 1~3등급이면 점수가 가장 낮은 1~2개 영역 선택
+  const lowGradeIds = rankedAreas.filter((id) => (paps[id].evaluation?.grade ?? 3) >= 4);
+  const selectedWeakIds: ExerciseAreaId[] =
+    lowGradeIds.length > 0 ? lowGradeIds.slice(0, 2) : rankedAreas.slice(0, 2);
+
+  // BMI가 과체중/비만이면 심폐지구력(유산소) 보완을 함께 포함
+  const isOverweightOrObese = bmiResult?.category === '과체중' || bmiResult?.category === '비만';
+  if (isOverweightOrObese && !selectedWeakIds.includes('cardio')) {
+    selectedWeakIds.unshift('cardio');
+    if (selectedWeakIds.length > 2) selectedWeakIds.pop();
   }
 
-  const weakAreas = weakIds.map((id) => areaNames[id]);
+  const weakAreas =
+    lowGradeIds.length > 0
+      ? lowGradeIds.map((id) => areaNames[id])
+      : selectedWeakIds.map((id) => areaNames[id]);
+
   const postureCareNeeded =
     Boolean(posture.front?.scoliosisSuspected) || Boolean(posture.side?.turtleNeckSuspected);
-  const isOverweightOrObese = bmiResult?.category === '과체중' || bmiResult?.category === '비만';
 
-  const pool: Array<{ focus: string; main: string }> = [];
-  if (isOverweightOrObese) {
-    pool.push({
-      focus: '유산소 체중 관리',
-      main: '관절에 무리 없는 빠르게 걷기 또는 자전거 타기 (20분)',
-    });
-  }
-  weakIds.forEach((id) => {
-    if (id === 'cardio') {
-      pool.push({
-        focus: '심폐지구력 키우기',
-        main: '신나는 음악과 함께 줄넘기·제자리 뛰기 인터벌 (20분)',
-      });
-    } else if (id === 'strength') {
-      pool.push({
-        focus: '근력 쑥쑥',
-        main: '스쿼트·플랭크·무릎 대고 팔굽혀펴기 3세트 (20분)',
-      });
-    } else if (id === 'flexibility') {
-      pool.push({
-        focus: '유연성 쭉쭉',
-        main: '어린이 요가 + 앉아 윗몸 앞으로 굽히기 스트레칭 (20분)',
-      });
-    } else if (id === 'power') {
-      pool.push({
-        focus: '순발력 점프',
-        main: '짧은 왕복 달리기 놀이 + 제자리 멀리뛰기 연습 (20분)',
-      });
-    }
-  });
-  if (postureCareNeeded) {
-    pool.push({
-      focus: '바른 자세·거북목 교정',
-      main: '벽에 등 대고 서기 + 고양이-소 등 스트레칭 + 턱 당기기 운동 (20분)',
-    });
-  }
-  if (pool.length === 0) {
-    pool.push(
-      { focus: '즐거운 전신 스포츠', main: '좋아하는 줄넘기·배드민턴 또는 축구 놀이 (20분)' },
-      { focus: '활기찬 체력 유지', main: '가족과 산책로 빠르게 걷기 + 전신 스트레칭 (20분)' }
-    );
-  }
+  // 자세 이상 소견 시 매일 배정할 유연성·척추 교정 동작
+  const cobraExercise = getExerciseById('flex-cobra');
+  const armTwistExercise = getExerciseById('flex-arm-twist');
+  const postureDailyExercises = [cobraExercise, armTwistExercise].filter(
+    (item): item is NonNullable<typeof item> => Boolean(item)
+  );
 
-  // 서울 7330: 일주일 3번 이상(4일 배정: 월·수·금·토), 하루 30분(준비5 + 본20 + 정리5)
-  const workoutIndices = weakIds.length >= 2 || isOverweightOrObese ? [0, 1, 3, 4, 5] : [0, 2, 4, 5];
+  // 서울 7330 원칙: 7일 중 4일(월·수·금·토) 운동일 배정(주 3회 이상), 매회 30분 이상
+  const workoutIndices =
+    lowGradeIds.length >= 2 || isOverweightOrObese ? [0, 1, 3, 4, 5] : [0, 2, 4, 5];
   const dayNames = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일'];
-  const warmups = [
-    '목·어깨·무릎·발목 돌리기 + 제자리 걷기 (5분)',
-    '팔 크게 돌리기 + 기지개 켜며 숨 크게 쉬기 (5분)',
-  ];
-  const cooldowns = [
-    '종아리·허벅지 천천히 늘리기 + 심호흡 (5분)',
-    '어깨 힘 빼고 턴 뒤 허리·목 부드럽게 풀기 (5분)',
-  ];
 
-  let pIdx = 0;
+  const primaryPool = getExercisesByArea(selectedWeakIds[0]);
+  const secondaryPool = getExercisesByArea(selectedWeakIds[1] ?? 'flexibility');
+  const finisherPool = getExercisesByArea('flexibility');
+
+  let p1 = 0;
+  let p2 = 0;
+  let pf = 0;
+
   const days: ScheduleDay[] = dayNames.map((dayName, idx) => {
     if (workoutIndices.includes(idx)) {
-      const picked = pool[pIdx % pool.length];
-      pIdx += 1;
+      const ex1 = primaryPool[p1 % primaryPool.length];
+      p1 += 1;
+
+      const ex2Candidates = secondaryPool.filter((e) => e.id !== ex1.id);
+      const ex2 = ex2Candidates[p2 % ex2Candidates.length] ?? secondaryPool[0];
+      p2 += 1;
+
+      // 자세 이상 소견이 있으면 '엎드려 허리 뒤로 젖히기' 또는 '양팔 벌려 몸통 비틀기'를 매일 추가
+      let ex3 = postureCareNeeded
+        ? postureDailyExercises[idx % postureDailyExercises.length]
+        : finisherPool.filter((e) => e.id !== ex1.id && e.id !== ex2.id)[
+            pf % Math.max(1, finisherPool.length - 1)
+          ] ?? finisherPool[0];
+      if (!ex3 || ex3.id === ex1.id || ex3.id === ex2.id) {
+        ex3 = finisherPool.find((e) => e.id !== ex1.id && e.id !== ex2.id) ?? finisherPool[0];
+      }
+      pf += 1;
+
+      const dayExercises: ScheduledExercise[] = [
+        {
+          exercise: ex1,
+          assignedMinutes: 10,
+          reason: `${areaNames[ex1.areaId]}을(를) 튼튼하게 키우기 위해 추천해요!`,
+        },
+        {
+          exercise: ex2,
+          assignedMinutes: 10,
+          reason: `${areaNames[ex2.areaId]}을(를) 함께 보완해 균형을 맞춰요!`,
+        },
+        {
+          exercise: ex3,
+          assignedMinutes: 10,
+          reason: postureCareNeeded
+            ? '자세 분석 결과 바른 척추·목 정렬을 위해 매일 추가했어요!'
+            : '마무리 유연성과 바른 자세 유지를 위해 추천해요!',
+        },
+      ];
+
+      const purposeAreas = Array.from(
+        new Set(dayExercises.map((d) => areaNames[d.exercise.areaId]))
+      );
+      const totalMinutes = dayExercises.reduce((sum, item) => sum + item.assignedMinutes, 0);
+
       return {
         dayName,
         isWorkout: true,
-        focusTag: picked.focus,
-        warmup: warmups[idx % warmups.length],
-        mainWorkout: picked.main,
-        cooldown: cooldowns[idx % cooldowns.length],
+        focusTag: `${purposeAreas.slice(0, 2).join(' + ')} 보완`,
+        purposeAreas,
+        totalMinutes,
+        exercises: dayExercises,
         restTip: '',
+      };
+    }
+
+    // 휴식일에도 자세 이상 소견이 있으면 가벼운 척추·유연성 교정 동작을 매일 배정
+    if (postureCareNeeded && postureDailyExercises.length > 0) {
+      const dailyPosture = postureDailyExercises[idx % postureDailyExercises.length];
+      return {
+        dayName,
+        isWorkout: false,
+        focusTag: '매일 바른 자세 교정',
+        purposeAreas: ['유연성 · 자세 교정'],
+        totalMinutes: 10,
+        exercises: [
+          {
+            exercise: dailyPosture,
+            assignedMinutes: 10,
+            reason: '자세 이상 소견(척추·거북목 주의) 예방을 위해 휴식일에도 가볍게 매일 해요!',
+          },
+        ],
+        restTip: '자세 교정 스트레칭 10분만 부드럽게 따라 하고 푹 쉬어요!',
       };
     }
 
     return {
       dayName,
       isWorkout: false,
-      focusTag: '휴식 · 바른 자세',
-      warmup: '',
-      mainWorkout: '',
-      cooldown: '',
-      restTip: postureCareNeeded
-        ? '5분 목·어깨 기지개 켜고 물 충분히 마시며 푹 쉬어요!'
-        : '근육이 자라는 시간! 바른 자세로 앉고 일찍 잠자리에 들어요.',
+      focusTag: '휴식 · 수면 회복',
+      purposeAreas: ['휴식 및 회복'],
+      totalMinutes: 0,
+      exercises: [],
+      restTip: '근육이 쑥쑥 자라는 날! 물 충분히 마시고 일찍 잠자리에 들어요.',
     };
   });
 
   const summaryFocus =
-    weakAreas.length > 0
-      ? `약점 영역(${weakAreas.join(', ')})을 집중 보완하도록 구성했어요!`
-      : '모든 영역이 고르게 튼튼해서 즐겁게 체력을 유지하는 스케줄을 짰어요!';
+    lowGradeIds.length > 0
+      ? `PAPS에서 보완이 필요한 [${weakAreas.join(', ')}] 중심의 교과서 실제 동작으로 하루 30분 이상 구성했어요!`
+      : `가장 보강하면 좋은 [${weakAreas.join(', ')}] 동작을 조합해 하루 30분 서울 7330 스케줄을 만들었어요!`;
 
   return { days, weakAreas, summaryFocus };
 }

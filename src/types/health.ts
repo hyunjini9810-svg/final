@@ -84,13 +84,37 @@ export interface PostureState {
   side: SidePostureResult | null;
 }
 
+export type ExerciseAreaId = 'cardio' | 'strength' | 'flexibility' | 'power';
+
+export type ExerciseDifficulty = '쉬움' | '보통' | '도전';
+
+export interface ExerciseItem {
+  id: string;
+  areaId: ExerciseAreaId;
+  areaLabel: string;
+  name: string;
+  description: string;
+  steps: string[];
+  recommendedVolume: string;
+  durationMinutes: number;
+  difficulty: ExerciseDifficulty;
+  bubbleTip: string;
+  illustrationId: string;
+}
+
+export interface ScheduledExercise {
+  exercise: ExerciseItem;
+  reason: string;
+  assignedMinutes: number;
+}
+
 export interface ScheduleDay {
   dayName: string;
   isWorkout: boolean;
   focusTag: string;
-  warmup: string;
-  mainWorkout: string;
-  cooldown: string;
+  purposeAreas: string[];
+  totalMinutes: number;
+  exercises: ScheduledExercise[];
   restTip: string;
 }
 

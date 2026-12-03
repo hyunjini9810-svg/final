@@ -1,10 +1,12 @@
+import { useState } from 'react';
 import {
   computeTotalPaps,
   generateSeoul7330Schedule,
   PAPS_AREAS,
   PAPS_GRADE_META,
 } from '../data/standards';
-import type { HealthAppState, PapsAreaId } from '../types/health';
+import type { HealthAppState, PapsAreaId, ScheduledExercise } from '../types/health';
+import ExerciseIllustration from './ExerciseIllustration';
 
 interface Step5ReportAndScheduleProps {
   state: HealthAppState;
@@ -82,6 +84,17 @@ export default function Step5ReportAndSchedule({
   const overallMeta = PAPS_GRADE_META[overallGrade];
 
   const { days, weakAreas, summaryFocus } = generateSeoul7330Schedule(paps, bmi, posture);
+
+  const firstWorkoutIdx = Math.max(0, days.findIndex((d) => d.exercises.length > 0));
+  const [selectedDayIdx, setSelectedDayIdx] = useState<number>(firstWorkoutIdx);
+  const [selectedExerciseId, setSelectedExerciseId] = useState<string>(
+    days[firstWorkoutIdx]?.exercises[0]?.exercise.id ?? ''
+  );
+
+  const activeDay = days[selectedDayIdx] ?? days[0];
+  const activeScheduled: ScheduledExercise | undefined =
+    activeDay.exercises.find((e) => e.exercise.id === selectedExerciseId) ??
+    activeDay.exercises[0];
 
   const areaRows: Array<{ id: PapsAreaId; name: string; icon: string }> = [
     ...PAPS_AREAS.map((a) => ({ id: a.id, name: a.name, icon: a.icon })),
@@ -303,7 +316,7 @@ export default function Step5ReportAndSchedule({
         )}
       </div>
 
-      {/* 서울 7330 7일 운동 스케줄 */}
+      {/* 서울 7330 7일 운동 스케줄 & 교과서 동작 일러스트 가이드 */}
       <div className="rounded-3xl border-2 border-amber-300 bg-white p-6 sm:p-8 shadow-lg">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
@@ -317,64 +330,199 @@ export default function Step5ReportAndSchedule({
           </div>
         </div>
 
+        {(scoliosisSuspected || turtleNeckSuspected) && (
+          <div className="mb-5 rounded-2xl border-2 border-amber-300 bg-amber-50 p-4 text-sm font-bold text-amber-950 flex items-start gap-2.5">
+            <span className="text-xl" aria-hidden="true">🧘</span>
+            <p>
+              자세 분석에서 주의 소견이 보여서, 척추와 등을 펴는{' '}
+              <strong>&lsquo;엎드려 허리 뒤로 젖히기&rsquo;</strong>와{' '}
+              <strong>&lsquo;양팔 벌려 몸통 비틀기&rsquo;</strong> 동작을 매일 스케줄에 함께 넣었어요!
+            </p>
+          </div>
+        )}
+
+        {/* 선택한 운동 동작 가이드 카드 (일러스트 + 단계별 설명 + 말풍선) */}
+        {activeScheduled && (
+          <div className="mb-6 rounded-3xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50 via-white to-amber-50 p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <span className="rounded-full bg-emerald-600 px-3 py-1 text-xs font-extrabold text-white">
+                  {activeDay.dayName} 동작 보기
+                </span>
+                <span className="rounded-full bg-amber-200 px-3 py-1 text-xs font-extrabold text-amber-950">
+                  난이도: {activeScheduled.exercise.difficulty}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {activeDay.exercises.map((item) => {
+                  const isCurrent = item.exercise.id === activeScheduled.exercise.id;
+                  return (
+                    <button
+                      key={item.exercise.id}
+                      type="button"
+                      onClick={() => setSelectedExerciseId(item.exercise.id)}
+                      className={`rounded-full px-3 py-1 text-xs font-extrabold cursor-pointer transition ${
+                        isCurrent
+                          ? 'bg-emerald-600 text-white shadow'
+                          : 'bg-white border border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                      }`}
+                    >
+                      {item.exercise.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-5 items-center">
+              <div className="md:col-span-2">
+                <ExerciseIllustration
+                  illustrationId={activeScheduled.exercise.illustrationId}
+                  title={activeScheduled.exercise.name}
+                  className="w-full h-44 sm:h-48"
+                />
+              </div>
+              <div className="md:col-span-3 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xl sm:text-2xl font-extrabold text-emerald-950">
+                    {activeScheduled.exercise.name}
+                  </h3>
+                  <span className="rounded-full bg-emerald-100 px-3 py-0.5 text-xs font-extrabold text-emerald-800">
+                    {activeScheduled.exercise.areaLabel} 보완
+                  </span>
+                </div>
+
+                <p className="text-sm sm:text-base font-medium text-slate-700">
+                  {activeScheduled.exercise.description}
+                </p>
+
+                <ul className="space-y-1 rounded-2xl bg-white/90 border border-emerald-200 p-3 text-xs sm:text-sm font-bold text-slate-700">
+                  {activeScheduled.exercise.steps.map((stepText) => (
+                    <li key={stepText}>{stepText}</li>
+                  ))}
+                </ul>
+
+                <div className="flex flex-wrap gap-2 text-xs font-extrabold">
+                  <span className="rounded-xl bg-amber-100 border border-amber-300 px-3 py-1.5 text-amber-950">
+                    ⏱️ 권장: {activeScheduled.exercise.recommendedVolume}
+                  </span>
+                  <span className="rounded-xl bg-emerald-100 border border-emerald-300 px-3 py-1.5 text-emerald-950">
+                    💡 추천 이유: {activeScheduled.reason}
+                  </span>
+                </div>
+
+                {/* 교과서 말풍선 격려 문구 */}
+                <div className="relative rounded-2xl border-2 border-amber-300 bg-amber-100/90 px-4 py-2.5 text-sm font-extrabold text-amber-950">
+                  💬 선생님 응원 팁: &ldquo;{activeScheduled.exercise.bubbleTip}&rdquo;
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 7일 스케줄 테이블 */}
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="bg-emerald-600 text-white">
-                <th className="p-3 rounded-tl-xl">요일</th>
-                <th className="p-3">목표</th>
-                <th className="p-3">하루 30분 운동 구성</th>
-                <th className="p-3 rounded-tr-xl text-center">실천 체크</th>
+                <th className="p-3 rounded-tl-xl whitespace-nowrap">요일</th>
+                <th className="p-3">운동 종류 (마우스를 올리거나 눌러 보세요!)</th>
+                <th className="p-3 whitespace-nowrap">총 운동시간</th>
+                <th className="p-3 whitespace-nowrap">보완 목적</th>
+                <th className="p-3 whitespace-nowrap text-center">동작 보기</th>
+                <th className="p-3 rounded-tr-xl text-center whitespace-nowrap">실천 체크</th>
               </tr>
             </thead>
             <tbody>
               {days.map((day, idx) => {
                 const checked = checkedDays[idx];
+                const isSelectedDay = idx === selectedDayIdx;
                 return (
                   <tr
                     key={day.dayName}
-                    className={`border-b border-emerald-100 ${
+                    className={`border-b border-emerald-100 transition ${
                       checked
                         ? 'bg-emerald-50'
-                        : day.isWorkout
-                          ? 'bg-amber-50/40'
-                          : 'bg-white'
+                        : isSelectedDay
+                          ? 'bg-amber-50'
+                          : day.isWorkout
+                            ? 'bg-amber-50/30'
+                            : 'bg-white'
                     }`}
                   >
                     <td className="p-3 font-extrabold text-slate-900 whitespace-nowrap">
                       {day.dayName}
                     </td>
-                    <td className="p-3 whitespace-nowrap">
-                      <span
-                        className={`inline-block rounded-full px-3 py-1 text-xs font-extrabold ${
-                          day.isWorkout
-                            ? 'bg-amber-300 text-slate-900'
-                            : 'bg-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {day.focusTag}
-                      </span>
-                    </td>
                     <td className="p-3">
-                      {day.isWorkout ? (
-                        <ul className="space-y-1 text-xs sm:text-sm">
-                          <li>
-                            <strong className="text-emerald-800">준비운동(5분):</strong> {day.warmup}
-                          </li>
-                          <li>
-                            <strong className="text-emerald-800">본운동(20분):</strong>{' '}
-                            <span className="font-bold text-slate-900">{day.mainWorkout}</span>
-                          </li>
-                          <li>
-                            <strong className="text-emerald-800">정리운동(5분):</strong> {day.cooldown}
-                          </li>
-                        </ul>
+                      {day.exercises.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {day.exercises.map((item) => {
+                            const isHoveredOrActive =
+                              isSelectedDay && item.exercise.id === activeScheduled?.exercise.id;
+                            return (
+                              <button
+                                key={item.exercise.id}
+                                type="button"
+                                onMouseEnter={() => {
+                                  setSelectedDayIdx(idx);
+                                  setSelectedExerciseId(item.exercise.id);
+                                }}
+                                onClick={() => {
+                                  setSelectedDayIdx(idx);
+                                  setSelectedExerciseId(item.exercise.id);
+                                }}
+                                className={`rounded-xl border px-2.5 py-1.5 text-xs font-extrabold cursor-pointer transition text-left ${
+                                  isHoveredOrActive
+                                    ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
+                                    : 'border-emerald-200 bg-white text-slate-800 hover:border-emerald-500 hover:bg-emerald-50'
+                                }`}
+                              >
+                                {item.exercise.name}{' '}
+                                <span className="opacity-80">({item.assignedMinutes}분)</span>
+                              </button>
+                            );
+                          })}
+                        </div>
                       ) : (
                         <p className="text-xs sm:text-sm text-slate-600">{day.restTip}</p>
                       )}
                     </td>
-                    <td className="p-3 text-center">
+                    <td className="p-3 font-extrabold text-emerald-900 whitespace-nowrap">
+                      {day.totalMinutes > 0 ? `${day.totalMinutes}분` : '휴식'}
+                    </td>
+                    <td className="p-3">
+                      <div className="flex flex-wrap gap-1">
+                        {day.purposeAreas.map((area) => (
+                          <span
+                            key={area}
+                            className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-extrabold whitespace-nowrap ${
+                              day.isWorkout
+                                ? 'bg-amber-200 text-amber-950'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {area}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="p-3 text-center whitespace-nowrap">
+                      {day.exercises.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDayIdx(idx);
+                            setSelectedExerciseId(day.exercises[0].exercise.id);
+                          }}
+                          className="rounded-xl border border-amber-300 bg-amber-100 hover:bg-amber-200 px-3 py-1.5 text-xs font-extrabold text-amber-950 cursor-pointer"
+                        >
+                          👀 동작 그림
+                        </button>
+                      ) : (
+                        <span className="text-xs text-slate-400">-</span>
+                      )}
+                    </td>
+                    <td className="p-3 text-center whitespace-nowrap">
                       <label className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3 py-2 cursor-pointer font-bold text-xs">
                         <input
                           type="checkbox"
@@ -394,7 +542,7 @@ export default function Step5ReportAndSchedule({
 
         <div className="mt-6 rounded-2xl bg-gradient-to-r from-emerald-600 to-amber-500 p-5 text-center text-white shadow">
           <p className="text-lg sm:text-2xl font-extrabold font-display">
-            🏃‍♀️ 서울 7330 약속: 일주일 3번 이상, 하루 30분 이상 규칙적으로 운동하자! 🏃‍♂️
+            🏃‍♀️ 서울 7330 캠페인: 일주일 3회 이상, 하루 30분 규칙적 운동으로 건강을 지켜요! 🏃‍♂️
           </p>
         </div>
 
