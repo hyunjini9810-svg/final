@@ -1,0 +1,247 @@
+import * as poseDetection from '@tensorflow-models/pose-detection';
+import type {
+  FrontPostureResult,
+  PostureMetric,
+  SidePostureResult,
+} from '../types/health';
+
+function findKp(keypoints: poseDetection.Keypoint[], name: string): poseDetection.Keypoint | undefined {
+  return keypoints.find((k) => k.name === name);
+}
+
+/**
+ * 정면 자세 분석 (어깨 높이 차이 10% 이상 시 '어깨 비대칭 주의' 및 척추 측만 의심 판정)
+ */
+export function analyzeFrontPose(
+  keypoints: poseDetection.Keypoint[],
+  imageDataUrl: string
+): FrontPostureResult | null {
+  const ls = findKp(keypoints, 'left_shoulder');
+  const rs = findKp(keypoints, 'right_shoulder');
+  const lh = findKp(keypoints, 'left_hip');
+  const rh = findKp(keypoints, 'right_hip');
+  const nose = findKp(keypoints, 'nose');
+
+  if (!ls || !rs || !lh || !rh || !nose) return null;
+  if ((ls.score ?? 0) < 0.25 || (rs.score ?? 0) < 0.25 || (lh.score ?? 0) < 0.25 || (rh.score ?? 0) < 0.25) {
+    return null;
+  }
+
+  // 어깨 너비 대비 좌우 어깨 y축 높이 차이(%)
+  const shoulderWidth = Math.max(Math.abs(ls.x - rs.x), 20);
+  const shoulderDiffPercent = Math.round((Math.abs(ls.y - rs.y) / shoulderWidth) * 1000) / 10;
+
+  // 골반 너비 대비 좌우 골반 y축 높이 차이(%)
+  const pelvisWidth = Math.max(Math.abs(lh.x - rh.x), 20);
+  const pelvisDiffPercent = Math.round((Math.abs(lh.y - rh.y) / pelvisWidth) * 1000) / 10;
+
+  // 몸통 중심선 기울기 (어깨 중심 - 골반 중심)
+  const midShoulderX = (ls.x + rs.x) / 2;
+  const midShoulderY = (ls.y + rs.y) / 2;
+  const midHipX = (lh.x + rh.x) / 2;
+  const midHipY = (lh.y + rh.y) / 2;
+  const torsoAngleDeg =
+    Math.round(
+      Math.atan2(Math.abs(midShoulderX - midHipX), Math.max(Math.abs(midHipY - midShoulderY), 1)) *
+        (180 / Math.PI) *
+        10
+    ) / 10;
+
+  const shoulderAsymmetry = shoulderDiffPercent >= 10;
+  const shoulderWarning = shoulderAsymmetry
+    ? '어깨 비대칭 주의'
+    : shoulderDiffPercent >= 5
+      ? '어깨 높이 약간 차이'
+      : '어깨 수평 바름';
+
+  const pelvisStatus: PostureMetric['status'] =
+    pelvisDiffPercent >= 10 ? 'alert' : pelvisDiffPercent >= 5 ? 'caution' : 'good';
+  const torsoStatus: PostureMetric['status'] =
+    torsoAngleDeg >= 5 ? 'alert' : torsoAngleDeg >= 2.5 ? 'caution' : 'good';
+
+  const scoliosisSuspected = shoulderAsymmetry || pelvisStatus === 'alert' || torsoStatus === 'alert';
+  const overallStatus: FrontPostureResult['overallStatus'] = scoliosisSuspected
+    ? 'alert'
+    : shoulderDiffPercent >= 5 || pelvisStatus === 'caution' || torsoStatus === 'caution'
+      ? 'caution'
+      : 'good';
+
+  const comment = scoliosisSuspected
+    ? '어깨나 골반 높이에 10% 이상 차이가 보여요! 척추 측만증 확인을 위해 보건 선생님이나 부모님과 함께 확인해 보자!'
+    : overallStatus === 'caution'
+      ? '대체로 바르지만 어깨나 몸통이 조금 기울어 있어요. 양발에 힘을 고르게 주고 서는 연습을 해요!'
+      : '좌우 어깨와 골반이 반듯하게 수평을 이루고 있어요! 아주 멋진 바른 자세예요!';
+
+  const metrics: PostureMetric[] = [
+    {
+      label: '좌우 어깨 높이 차이',
+      valueText: `${shoulderDiffPercent}%`,
+      status: shoulderAsymmetry ? 'alert' : shoulderDiffPercent >= 5 ? 'caution' : 'good',
+      statusText: shoulderWarning,
+    },
+    {
+      label: '좌우 골반 높이 차이',
+      valueText: `${pelvisDiffPercent}%`,
+      status: pelvisStatus,
+      statusText:
+        pelvisStatus === 'alert'
+          ? '골반 비대칭 주의'
+          : pelvisStatus === 'caution'
+            ? '약간 차이 있음'
+            : '골반 수평 바름',
+    },
+    {
+      label: '몸통 중심선 기울기',
+      valueText: `${torsoAngleDeg}°`,
+      status: torsoStatus,
+      statusText:
+        torsoStatus === 'alert' ? '기울기 주의' : torsoStatus === 'caution' ? '약간 기울어짐' : '중심선 바름',
+    },
+  ];
+
+  return {
+    imageDataUrl,
+    shoulderDiffPercent,
+    pelvisDiffPercent,
+    shoulderWarning,
+    scoliosisSuspected,
+    overallStatus,
+    comment,
+    metrics,
+  };
+}
+
+/**
+ * 측면 자세 분석 (귀-어깨-골반 수직 직선 각도 계산으로 거북목 여부 판정)
+ */
+export function analyzeSidePose(
+  keypoints: poseDetection.Keypoint[],
+  imageDataUrl: string
+): SidePostureResult | null {
+  const leftEar = findKp(keypoints, 'left_ear');
+  const leftShoulder = findKp(keypoints, 'left_shoulder');
+  const leftHip = findKp(keypoints, 'left_hip');
+
+  const rightEar = findKp(keypoints, 'right_ear');
+  const rightShoulder = findKp(keypoints, 'right_shoulder');
+  const rightHip = findKp(keypoints, 'right_hip');
+
+  const leftScore =
+    (leftEar?.score ?? 0) + (leftShoulder?.score ?? 0) + (leftHip?.score ?? 0);
+  const rightScore =
+    (rightEar?.score ?? 0) + (rightShoulder?.score ?? 0) + (rightHip?.score ?? 0);
+
+  const useLeft = leftScore >= rightScore;
+  const ear = useLeft ? leftEar : rightEar;
+  const shoulder = useLeft ? leftShoulder : rightShoulder;
+  const hip = useLeft ? leftHip : rightHip;
+
+  if (!ear || !shoulder || !hip) return null;
+  if ((ear.score ?? 0) < 0.2 || (shoulder.score ?? 0) < 0.25 || (hip.score ?? 0) < 0.25) {
+    return null;
+  }
+
+  // 목 각도: 귀-어깨 선이 수직선(y축)에서 얼마나 기울어졌는지 계산
+  const neckAngleDeg =
+    Math.round(
+      Math.atan2(Math.abs(ear.x - shoulder.x), Math.max(Math.abs(shoulder.y - ear.y), 1)) *
+        (180 / Math.PI) *
+        10
+    ) / 10;
+
+  // 귀-어깨-골반 3점 각도 (일직선이면 180°, 꺾일수록 작아짐 -> 180°와의 편차 계산)
+  const v1x = ear.x - shoulder.x;
+  const v1y = ear.y - shoulder.y;
+  const v2x = hip.x - shoulder.x;
+  const v2y = hip.y - shoulder.y;
+  const dot = v1x * v2x + v1y * v2y;
+  const mag1 = Math.max(Math.hypot(v1x, v1y), 1);
+  const mag2 = Math.max(Math.hypot(v2x, v2y), 1);
+  const cosTheta = Math.max(-1, Math.min(1, dot / (mag1 * mag2)));
+  const innerDeg = Math.acos(cosTheta) * (180 / Math.PI);
+  const earShoulderHipAngleDeg = Math.round(Math.abs(180 - innerDeg) * 10) / 10;
+
+  const turtleNeckSuspected = neckAngleDeg >= 15 || earShoulderHipAngleDeg >= 18;
+  const overallStatus: SidePostureResult['overallStatus'] = turtleNeckSuspected
+    ? 'alert'
+    : neckAngleDeg >= 9 || earShoulderHipAngleDeg >= 10
+      ? 'caution'
+      : 'good';
+
+  const comment = turtleNeckSuspected
+    ? '귀가 어깨보다 앞으로 나와 거북목이 의심돼요! 스마트폰이나 책을 볼 때 턱을 살짝 당기고 허리를 펴 보자!'
+    : overallStatus === 'caution'
+      ? '귀-어깨-골반이 거의 곧지만 고개가 살짝 앞으로 나왔어요. 가슴을 펴는 기지개를 자주 해 보아요!'
+      : '귀-어깨-골반이 수직 일직선에 가까워요! 목과 척추가 아주 바르게 서 있어요!';
+
+  const metrics: PostureMetric[] = [
+    {
+      label: '목(귀-어깨) 수직 각도',
+      valueText: `${neckAngleDeg}°`,
+      status: neckAngleDeg >= 15 ? 'alert' : neckAngleDeg >= 9 ? 'caution' : 'good',
+      statusText:
+        neckAngleDeg >= 15 ? '거북목 주의' : neckAngleDeg >= 9 ? '약간 앞으로 나옴' : '목 정렬 바름',
+    },
+    {
+      label: '귀-어깨-골반 일직선 편차',
+      valueText: `${earShoulderHipAngleDeg}°`,
+      status: earShoulderHipAngleDeg >= 18 ? 'alert' : earShoulderHipAngleDeg >= 10 ? 'caution' : 'good',
+      statusText:
+        earShoulderHipAngleDeg >= 18
+          ? '거북목·굽은 자세 주의'
+          : earShoulderHipAngleDeg >= 10
+            ? '약간 굽음'
+            : '수직 정렬 우수',
+    },
+  ];
+
+  return {
+    imageDataUrl,
+    neckAngleDeg,
+    earShoulderHipAngleDeg,
+    turtleNeckSuspected,
+    overallStatus,
+    comment,
+    metrics,
+  };
+}
+
+/**
+ * 캔버스 위에 MoveNet 관절 포인트 및 연결선 그리기
+ */
+export function drawPoseOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  keypoints: poseDetection.Keypoint[],
+  scaleX = 1,
+  scaleY = 1
+): void {
+  const pairs = poseDetection.util.getAdjacentPairs(poseDetection.SupportedModels.MoveNet);
+
+  ctx.save();
+  ctx.strokeStyle = '#10b981';
+  ctx.lineWidth = 4;
+
+  pairs.forEach(([i, j]) => {
+    const kp1 = keypoints[i];
+    const kp2 = keypoints[j];
+    if (!kp1 || !kp2) return;
+    if ((kp1.score ?? 0) < 0.25 || (kp2.score ?? 0) < 0.25) return;
+    ctx.beginPath();
+    ctx.moveTo(kp1.x * scaleX, kp1.y * scaleY);
+    ctx.lineTo(kp2.x * scaleX, kp2.y * scaleY);
+    ctx.stroke();
+  });
+
+  keypoints.forEach((kp) => {
+    if ((kp.score ?? 0) < 0.25) return;
+    ctx.fillStyle = '#facc15';
+    ctx.strokeStyle = '#065f46';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(kp.x * scaleX, kp.y * scaleY, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  });
+
+  ctx.restore();
+}
