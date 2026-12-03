@@ -5,8 +5,64 @@ import type {
   SidePostureResult,
 } from '../types/health';
 
+export const MIN_POSE_CONFIDENCE = 0.6;
+
 function findKp(keypoints: poseDetection.Keypoint[], name: string): poseDetection.Keypoint | undefined {
   return keypoints.find((k) => k.name === name);
+}
+
+/**
+ * 자동 촬영을 위한 전신 관절(keypoint) 인식 검증
+ * - 주요 관절의 신뢰도(score)가 MIN_POSE_CONFIDENCE(0.6) 이상이고
+ * - 정면(어깨·골반·무릎·발목) / 측면(귀·어깨·골반·무릎·발목)이 모두 화면 안쪽에 들어왔는지 확인합니다.
+ */
+export function checkFullBodyKeypoints(
+  keypoints: poseDetection.Keypoint[],
+  mode: 'front' | 'side',
+  frameWidth: number,
+  frameHeight: number,
+  minScore = MIN_POSE_CONFIDENCE
+): { valid: boolean; reason: string } {
+  const inBounds = (kp?: poseDetection.Keypoint): boolean => {
+    if (!kp || (kp.score ?? 0) < minScore) return false;
+    const mx = frameWidth * 0.02;
+    const my = frameHeight * 0.02;
+    return kp.x >= mx && kp.x <= frameWidth - mx && kp.y >= my && kp.y <= frameHeight - my;
+  };
+
+  if (mode === 'front') {
+    const required = [
+      'nose',
+      'left_shoulder',
+      'right_shoulder',
+      'left_hip',
+      'right_hip',
+      'left_knee',
+      'right_knee',
+      'left_ankle',
+      'right_ankle',
+    ];
+    const allOk = required.every((name) => inBounds(findKp(keypoints, name)));
+    return allOk
+      ? { valid: true, reason: '전신 관절이 모두 인식되었어요!' }
+      : {
+          valid: false,
+          reason: '머리부터 발목까지 전신이 화면 안에 들어오도록 조금 뒤로 서 주세요.',
+        };
+  }
+
+  const leftChain = ['left_ear', 'left_shoulder', 'left_hip', 'left_knee', 'left_ankle'];
+  const rightChain = ['right_ear', 'right_shoulder', 'right_hip', 'right_knee', 'right_ankle'];
+  const noseOk = inBounds(findKp(keypoints, 'nose'));
+  const leftOk = noseOk && leftChain.every((name) => inBounds(findKp(keypoints, name)));
+  const rightOk = noseOk && rightChain.every((name) => inBounds(findKp(keypoints, name)));
+
+  return leftOk || rightOk
+    ? { valid: true, reason: '옆모습 전신 관절이 모두 인식되었어요!' }
+    : {
+        valid: false,
+        reason: '옆모습의 귀·어깨·골반·무릎·발목이 모두 보이도록 뒤로 서 주세요.',
+      };
 }
 
 /**
