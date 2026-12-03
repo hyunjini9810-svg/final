@@ -559,7 +559,7 @@ export default function Step5ReportAndSchedule({
             onClick={onReset}
             className="rounded-2xl bg-amber-400 hover:bg-amber-500 px-6 py-4 text-base font-extrabold text-slate-900 shadow cursor-pointer"
           >
-            🔄 처음부터 다시 해보기
+            🔄 다음 학생에게 넘겨주기 (처음으로 돌아가기)
           </button>
         </div>
       </div>

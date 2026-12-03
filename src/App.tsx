@@ -7,8 +7,7 @@ import Step5ReportAndSchedule from './components/Step5ReportAndSchedule';
 import StepProgressBar from './components/StepProgressBar';
 import { evaluateBmi, evaluatePapsEvent, SCHOOL_INFO } from './data/standards';
 import type { HealthAppState, StepNumber } from './types/health';
-
-const STORAGE_KEY = 'seoul-yeonga-5-health-app-v1';
+import { clearSessionState, loadSessionState, saveSessionState } from './utils/sessionStore';
 
 function createInitialState(): HealthAppState {
   return {
@@ -42,53 +41,13 @@ function createInitialState(): HealthAppState {
   };
 }
 
-function loadSavedState(): HealthAppState {
-  const fallback = createInitialState();
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<HealthAppState>;
-    return {
-      ...fallback,
-      ...parsed,
-      student: { ...fallback.student, ...parsed.student },
-      body: { ...fallback.body, ...parsed.body },
-      paps: { ...fallback.paps, ...parsed.paps },
-      posture: { ...fallback.posture, ...parsed.posture },
-      checkedDays:
-        Array.isArray(parsed.checkedDays) && parsed.checkedDays.length === 7
-          ? parsed.checkedDays
-          : fallback.checkedDays,
-    };
-  } catch {
-    return fallback;
-  }
-}
-
 export default function App() {
-  const [state, setState] = useState<HealthAppState>(() => loadSavedState());
-  const [maxReachedStep, setMaxReachedStep] = useState<StepNumber>(() => loadSavedState().currentStep);
+  const [state, setState] = useState<HealthAppState>(() => loadSessionState(createInitialState()));
+  const [maxReachedStep, setMaxReachedStep] = useState<StepNumber>(() => state.currentStep);
 
-  // 모든 입력과 진행 상태를 localStorage에 자동 저장
+  // 같은 탭에서 새로고침 시 유지되도록 sessionStorage에 자동 저장 (창/탭 종료 시 자동 초기화)
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // 용량 초과 시 이미지를 제외한 데이터라도 저장
-      try {
-        const slim: HealthAppState = {
-          ...state,
-          posture: {
-            skipped: state.posture.skipped,
-            front: state.posture.front ? { ...state.posture.front, imageDataUrl: '' } : null,
-            side: state.posture.side ? { ...state.posture.side, imageDataUrl: '' } : null,
-          },
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
-      } catch {
-        // 무시
-      }
-    }
+    saveSessionState(state);
   }, [state]);
 
   const goToStep = (nextStep: StepNumber) => {
@@ -184,8 +143,8 @@ export default function App() {
   };
 
   const handleReset = () => {
-    if (window.confirm('저장된 모든 기록을 지우고 처음부터 다시 시작할까요?')) {
-      localStorage.removeItem(STORAGE_KEY);
+    if (window.confirm('정말 처음으로 돌아갈까요? 지금 기록은 사라져요!')) {
+      clearSessionState();
       const fresh = createInitialState();
       setState(fresh);
       setMaxReachedStep(1);
@@ -213,7 +172,7 @@ export default function App() {
               </div>
             </div>
             <span className="rounded-full border border-amber-300 bg-amber-100 px-3.5 py-1.5 text-xs sm:text-sm font-extrabold text-amber-900">
-              💾 새로고침해도 기록 자동 저장
+              🔒 창을 닫으면 기록 자동 초기화
             </span>
           </div>
 
@@ -275,7 +234,7 @@ export default function App() {
         </main>
 
         <footer className="mt-6 text-center text-xs sm:text-sm font-bold text-emerald-800/80 no-print">
-          서울연가초등학교 5학년 교육용 웹앱 · 모든 기록은 내 기기(localStorage)에만 보관돼요.
+          서울연가초등학교 5학년 교육용 웹앱 · 모든 기록과 사진은 현재 브라우저 탭(sessionStorage)에만 임시 보관되며 창을 닫으면 초기화돼요.
         </footer>
       </div>
     </div>
