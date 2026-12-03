@@ -6,9 +6,78 @@ import type {
 } from '../types/health';
 
 export const MIN_POSE_CONFIDENCE = 0.6;
+export const POSE_DRAW_MIN_SCORE = 0.45; // 스켈레톤 점/선 렌더링 최소 신뢰도 (저신뢰도 배경 오인식 방지)
+
+export interface CoordinateTransformOptions {
+  sourceWidth: number;
+  sourceHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+  fitMode?: 'stretch' | 'cover';
+}
+
+export interface DrawPoseOptions {
+  mode?: 'front' | 'side';
+  minScore?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+}
 
 function findKp(keypoints: poseDetection.Keypoint[], name: string): poseDetection.Keypoint | undefined {
   return keypoints.find((k) => k.name === name);
+}
+
+/**
+ * 비디오 원본 해상도(sourceWidth, sourceHeight)와 대상 캔버스 크기(targetWidth, targetHeight)가
+ * 다를 때 keypoint 좌표를 동일 비율로 보정하는 공용 좌표 변환 함수.
+ * - fitMode='stretch': 캔버스 전체 영역에 1:1 매핑 (target / source 비율 적용)
+ * - fitMode='cover': CSS object-cover와 동일한 비율/오프셋 매핑
+ */
+export function scaleKeypointsToCanvas(
+  keypoints: poseDetection.Keypoint[],
+  options: CoordinateTransformOptions
+): poseDetection.Keypoint[] {
+  const { sourceWidth, sourceHeight, targetWidth, targetHeight, fitMode = 'stretch' } = options;
+  if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+    return keypoints.map((kp) => ({ ...kp }));
+  }
+
+  if (fitMode === 'cover') {
+    const scale = Math.max(targetWidth / sourceWidth, targetHeight / sourceHeight);
+    const offsetX = (targetWidth - sourceWidth * scale) / 2;
+    const offsetY = (targetHeight - sourceHeight * scale) / 2;
+    return keypoints.map((kp) => ({
+      ...kp,
+      x: kp.x * scale + offsetX,
+      y: kp.y * scale + offsetY,
+    }));
+  }
+
+  const scaleX = targetWidth / sourceWidth;
+  const scaleY = targetHeight / sourceHeight;
+  return keypoints.map((kp) => ({
+    ...kp,
+    x: kp.x * scaleX,
+    y: kp.y * scaleY,
+  }));
+}
+
+/**
+ * 측면 자세에서 더 잘 보이는 쪽(신뢰도 합이 높은 좌/우)을 선택합니다.
+ */
+export function selectVisibleSide(keypoints: poseDetection.Keypoint[]): 'left' | 'right' {
+  const sideNames = (side: 'left' | 'right') => [
+    `${side}_ear`,
+    `${side}_shoulder`,
+    `${side}_hip`,
+    `${side}_knee`,
+    `${side}_ankle`,
+  ];
+
+  const sumScore = (side: 'left' | 'right') =>
+    sideNames(side).reduce((acc, name) => acc + (findKp(keypoints, name)?.score ?? 0), 0);
+
+  return sumScore('left') >= sumScore('right') ? 'left' : 'right';
 }
 
 export interface KeypointCheckFailure {
@@ -191,37 +260,70 @@ export function analyzeFrontPose(
   };
 }
 
+export interface SideAnalysisBounds {
+  width: number;
+  height: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
+}
+
+function isWithinCanvasBounds(
+  kp: poseDetection.Keypoint,
+  width: number,
+  height: number
+): boolean {
+  return (
+    Number.isFinite(kp.x) &&
+    Number.isFinite(kp.y) &&
+    kp.x >= 0 &&
+    kp.x <= width &&
+    kp.y >= 0 &&
+    kp.y <= height
+  );
+}
+
 /**
- * 측면 자세 분석 (귀-어깨-골반 수직 직선 각도 계산으로 거북목 여부 판정)
+ * 측면 자세 분석 (좌표 보정/신뢰도 검증 → 귀-어깨-골반 수직 직선 각도 계산으로 거북목 여부 판정)
  */
 export function analyzeSidePose(
   keypoints: poseDetection.Keypoint[],
-  imageDataUrl: string
+  imageDataUrl: string,
+  bounds?: SideAnalysisBounds
 ): SidePostureResult | null {
-  const leftEar = findKp(keypoints, 'left_ear');
-  const leftShoulder = findKp(keypoints, 'left_shoulder');
-  const leftHip = findKp(keypoints, 'left_hip');
+  // 1단계: 좌표 보정 (원본 비디오/스냅샷 크기가 주어지면 캔버스 좌표로 먼저 정규화)
+  const normalizedKeypoints =
+    bounds && bounds.width > 0 && bounds.height > 0
+      ? scaleKeypointsToCanvas(keypoints, {
+          sourceWidth: bounds.sourceWidth ?? bounds.width,
+          sourceHeight: bounds.sourceHeight ?? bounds.height,
+          targetWidth: bounds.width,
+          targetHeight: bounds.height,
+          fitMode: 'stretch',
+        })
+      : keypoints;
 
-  const rightEar = findKp(keypoints, 'right_ear');
-  const rightShoulder = findKp(keypoints, 'right_shoulder');
-  const rightHip = findKp(keypoints, 'right_hip');
-
-  const leftScore =
-    (leftEar?.score ?? 0) + (leftShoulder?.score ?? 0) + (leftHip?.score ?? 0);
-  const rightScore =
-    (rightEar?.score ?? 0) + (rightShoulder?.score ?? 0) + (rightHip?.score ?? 0);
-
-  const useLeft = leftScore >= rightScore;
-  const ear = useLeft ? leftEar : rightEar;
-  const shoulder = useLeft ? leftShoulder : rightShoulder;
-  const hip = useLeft ? leftHip : rightHip;
+  // 2단계: 보이는 쪽(score 합이 높은 좌/우) 선택 및 신뢰도·좌표 범위 재검증
+  const visibleSide = selectVisibleSide(normalizedKeypoints);
+  const ear = findKp(normalizedKeypoints, `${visibleSide}_ear`);
+  const shoulder = findKp(normalizedKeypoints, `${visibleSide}_shoulder`);
+  const hip = findKp(normalizedKeypoints, `${visibleSide}_hip`);
 
   if (!ear || !shoulder || !hip) return null;
-  if ((ear.score ?? 0) < 0.2 || (shoulder.score ?? 0) < 0.25 || (hip.score ?? 0) < 0.25) {
+  if ((ear.score ?? 0) < 0.35 || (shoulder.score ?? 0) < 0.4 || (hip.score ?? 0) < 0.4) {
     return null;
   }
 
-  // 목 각도: 귀-어깨 선이 수직선(y축)에서 얼마나 기울어졌는지 계산
+  if (bounds && bounds.width > 0 && bounds.height > 0) {
+    if (
+      !isWithinCanvasBounds(ear, bounds.width, bounds.height) ||
+      !isWithinCanvasBounds(shoulder, bounds.width, bounds.height) ||
+      !isWithinCanvasBounds(hip, bounds.width, bounds.height)
+    ) {
+      return null;
+    }
+  }
+
+  // 3단계: 보정·검증된 좌표로 목 각도 및 귀-어깨-골반 직선 편차 계산
   const neckAngleDeg =
     Math.round(
       Math.atan2(Math.abs(ear.x - shoulder.x), Math.max(Math.abs(shoulder.y - ear.y), 1)) *
@@ -288,39 +390,86 @@ export function analyzeSidePose(
 
 /**
  * 캔버스 위에 MoveNet 관절 포인트 및 연결선 그리기
+ * - minScore(기본 0.45) 미만인 keypoint는 점과 연결선 모두 그리지 않아 배경(천장·문틀) 오인식 튀는 현상 차단
+ * - side 모드에서는 더 잘 보이는 쪽(좌/우 중 하나)의 귀-어깨-골반-무릎-발목 옆선만 연결하고 가려진 반대쪽은 생략
  */
 export function drawPoseOnCanvas(
   ctx: CanvasRenderingContext2D,
   keypoints: poseDetection.Keypoint[],
-  scaleX = 1,
-  scaleY = 1
+  options: DrawPoseOptions = {}
 ): void {
-  const pairs = poseDetection.util.getAdjacentPairs(poseDetection.SupportedModels.MoveNet);
+  const mode = options.mode ?? 'front';
+  const minScore = options.minScore ?? POSE_DRAW_MIN_SCORE;
+  const maxWidth = options.maxWidth ?? ctx.canvas.width;
+  const maxHeight = options.maxHeight ?? ctx.canvas.height;
+
+  const isDrawable = (kp?: poseDetection.Keypoint): kp is poseDetection.Keypoint => {
+    if (!kp || (kp.score ?? 0) < minScore) return false;
+    if (maxWidth > 0 && maxHeight > 0) {
+      return isWithinCanvasBounds(kp, maxWidth, maxHeight);
+    }
+    return Number.isFinite(kp.x) && Number.isFinite(kp.y);
+  };
+
+  const drawPoint = (kp: poseDetection.Keypoint) => {
+    ctx.fillStyle = '#facc15';
+    ctx.strokeStyle = '#065f46';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(kp.x, kp.y, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  };
+
+  const drawLine = (kp1: poseDetection.Keypoint, kp2: poseDetection.Keypoint) => {
+    ctx.beginPath();
+    ctx.moveTo(kp1.x, kp1.y);
+    ctx.lineTo(kp2.x, kp2.y);
+    ctx.stroke();
+  };
 
   ctx.save();
   ctx.strokeStyle = '#10b981';
   ctx.lineWidth = 4;
 
+  if (mode === 'side') {
+    const visibleSide = selectVisibleSide(keypoints);
+    const chainNames = [
+      `${visibleSide}_ear`,
+      `${visibleSide}_shoulder`,
+      `${visibleSide}_hip`,
+      `${visibleSide}_knee`,
+      `${visibleSide}_ankle`,
+    ];
+    const chainPoints = chainNames.map((name) => findKp(keypoints, name));
+
+    for (let i = 0; i < chainPoints.length - 1; i += 1) {
+      const kp1 = chainPoints[i];
+      const kp2 = chainPoints[i + 1];
+      if (!isDrawable(kp1) || !isDrawable(kp2)) continue;
+      drawLine(kp1, kp2);
+    }
+
+    chainPoints.forEach((kp) => {
+      if (!isDrawable(kp)) return;
+      drawPoint(kp);
+    });
+
+    ctx.restore();
+    return;
+  }
+
+  const pairs = poseDetection.util.getAdjacentPairs(poseDetection.SupportedModels.MoveNet);
   pairs.forEach(([i, j]) => {
     const kp1 = keypoints[i];
     const kp2 = keypoints[j];
-    if (!kp1 || !kp2) return;
-    if ((kp1.score ?? 0) < 0.25 || (kp2.score ?? 0) < 0.25) return;
-    ctx.beginPath();
-    ctx.moveTo(kp1.x * scaleX, kp1.y * scaleY);
-    ctx.lineTo(kp2.x * scaleX, kp2.y * scaleY);
-    ctx.stroke();
+    if (!isDrawable(kp1) || !isDrawable(kp2)) return;
+    drawLine(kp1, kp2);
   });
 
   keypoints.forEach((kp) => {
-    if ((kp.score ?? 0) < 0.25) return;
-    ctx.fillStyle = '#facc15';
-    ctx.strokeStyle = '#065f46';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(kp.x * scaleX, kp.y * scaleY, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    if (!isDrawable(kp)) return;
+    drawPoint(kp);
   });
 
   ctx.restore();

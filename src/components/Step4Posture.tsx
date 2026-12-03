@@ -8,6 +8,9 @@ import {
   analyzeSidePose,
   checkFullBodyKeypoints,
   drawPoseOnCanvas,
+  POSE_DRAW_MIN_SCORE,
+  scaleKeypointsToCanvas,
+  selectVisibleSide,
 } from '../utils/postureAnalysis';
 
 interface Step4PostureProps {
@@ -214,27 +217,6 @@ export default function Step4Posture({
         return;
       }
 
-      let keypoints = latestKeypointsRef.current;
-      if (!keypoints && detectorRef.current) {
-        try {
-          const poses = await detectorRef.current.estimatePoses(video, { flipHorizontal: false });
-          keypoints = poses[0]?.keypoints ?? null;
-          console.log('[PoseDebug] 4. 수동/직전 estimatePoses 호출 결과:', keypoints);
-        } catch (err) {
-          console.error('[PoseDebug] 캡처 중 estimatePoses 오류:', err);
-          keypoints = null;
-        }
-      }
-
-      if (!keypoints) {
-        captureLockRef.current = false;
-        updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
-        setCaptureWarning(
-          '전신이 화면에 잘 보이지 않았어요! 머리부터 발목까지 나오게 서서 다시 시도해 주세요.'
-        );
-        return;
-      }
-
       const snap = document.createElement('canvas');
       snap.width = video.videoWidth || 640;
       snap.height = video.videoHeight || 480;
@@ -244,14 +226,85 @@ export default function Step4Posture({
         return;
       }
 
+      // 1단계: 현재 비디오 프레임을 먼저 스냅샷 캔버스에 그리기
       ctx.drawImage(video, 0, 0, snap.width, snap.height);
-      drawPoseOnCanvas(ctx, keypoints);
+
+      // 2단계: 카운트다운 동안의 움직임 오차를 없애기 위해 정지된 snap 프레임 자체로 재추론
+      let rawKeypoints = latestKeypointsRef.current;
+      let kpSourceWidth = video.videoWidth || snap.width;
+      let kpSourceHeight = video.videoHeight || snap.height;
+
+      if (detectorRef.current) {
+        try {
+          detectorRef.current.reset();
+          const snapPoses = await detectorRef.current.estimatePoses(snap, { flipHorizontal: false });
+          if (snapPoses.length > 0 && snapPoses[0].keypoints.length > 0) {
+            rawKeypoints = snapPoses[0].keypoints;
+            kpSourceWidth = snap.width;
+            kpSourceHeight = snap.height;
+          }
+        } catch (err) {
+          console.error('[PoseDebug] 스냅샷 재추론 오류 (직전 프레임으로 대체):', err);
+        }
+      }
+
+      if (!rawKeypoints) {
+        captureLockRef.current = false;
+        updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
+        setCaptureWarning(
+          '전신이 화면에 잘 보이지 않았어요! 머리부터 발목까지 나오게 서서 다시 시도해 주세요.'
+        );
+        return;
+      }
+
+      // 3단계: 좌표 보정 (원본 영상 크기 -> 스냅샷 캔버스 크기 정규화)
+      const normalizedKeypoints = scaleKeypointsToCanvas(rawKeypoints, {
+        sourceWidth: kpSourceWidth,
+        sourceHeight: kpSourceHeight,
+        targetWidth: snap.width,
+        targetHeight: snap.height,
+        fitMode: 'stretch',
+      });
+
+      if (targetMode === 'side') {
+        const overlay = overlayCanvasRef.current;
+        const visibleSide = selectVisibleSide(normalizedKeypoints);
+        console.log('[SidePoseDebug] 측면 촬영 좌표·해상도 확인:', {
+          videoOriginal: { videoWidth: video.videoWidth, videoHeight: video.videoHeight },
+          snapshotCanvas: { width: snap.width, height: snap.height },
+          overlayCanvas: overlay
+            ? {
+                width: overlay.width,
+                height: overlay.height,
+                clientWidth: overlay.clientWidth,
+                clientHeight: overlay.clientHeight,
+              }
+            : null,
+          visibleSide,
+          drawMinScore: POSE_DRAW_MIN_SCORE,
+          keypoints: normalizedKeypoints.map((k) => ({
+            name: k.name,
+            x: Math.round(k.x * 10) / 10,
+            y: Math.round(k.y * 10) / 10,
+            score: Math.round((k.score ?? 0) * 100) / 100,
+            inBounds: k.x >= 0 && k.x <= snap.width && k.y >= 0 && k.y <= snap.height,
+          })),
+        });
+      }
+
+      drawPoseOnCanvas(ctx, normalizedKeypoints, {
+        mode: targetMode,
+        minScore: POSE_DRAW_MIN_SCORE,
+        maxWidth: snap.width,
+        maxHeight: snap.height,
+      });
       // sessionStorage 용량 효율화를 위해 JPEG 포맷 사용 (파일 저장/외부 전송 없음)
       const dataUrl = snap.toDataURL('image/jpeg', 0.85);
 
+      // 4단계: 보정·검증된 좌표로 각도/균형 판정 계산
       const latestPosture = postureRef.current;
       if (targetMode === 'front') {
-        const frontRes = analyzeFrontPose(keypoints, dataUrl);
+        const frontRes = analyzeFrontPose(normalizedKeypoints, dataUrl);
         if (!frontRes) {
           captureLockRef.current = false;
           updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
@@ -262,15 +315,23 @@ export default function Step4Posture({
         }
         onChangeRef.current({ ...latestPosture, skipped: false, front: frontRes });
       } else {
-        const sideRes = analyzeSidePose(keypoints, dataUrl);
+        const sideRes = analyzeSidePose(normalizedKeypoints, dataUrl, {
+          width: snap.width,
+          height: snap.height,
+        });
         if (!sideRes) {
           captureLockRef.current = false;
           updateGuidanceIfChanged('aligning', '자세를 맞춰주세요');
           setCaptureWarning(
-            '옆모습의 귀·어깨·골반이 모두 보이도록 옆으로 서서 다시 촬영해 주세요!'
+            '옆모습의 귀·어깨·골반이 모두 선명하게 보이도록 옆으로 서서 다시 촬영해 주세요!'
           );
           return;
         }
+        console.log('[SidePoseDebug] 보정 좌표 기반 목 각도 계산 결과:', {
+          neckAngleDeg: sideRes.neckAngleDeg,
+          earShoulderHipAngleDeg: sideRes.earShoulderHipAngleDeg,
+          turtleNeckSuspected: sideRes.turtleNeckSuspected,
+        });
         onChangeRef.current({ ...latestPosture, skipped: false, side: sideRes });
       }
 
@@ -360,9 +421,11 @@ export default function Step4Posture({
       if (canvas && detector) {
         const vw = video.videoWidth;
         const vh = video.videoHeight;
-        if (canvas.width !== vw || canvas.height !== vh) {
-          canvas.width = vw;
-          canvas.height = vh;
+        const displayW = canvas.clientWidth || vw;
+        const displayH = canvas.clientHeight || vh;
+        if (canvas.width !== displayW || canvas.height !== displayH) {
+          canvas.width = displayW;
+          canvas.height = displayH;
         }
 
         const ctx = canvas.getContext('2d');
@@ -376,20 +439,39 @@ export default function Step4Posture({
             if (poses.length > 0 && poses[0].keypoints.length > 0) {
               const kps = poses[0].keypoints;
               latestKeypointsRef.current = kps;
-              drawPoseOnCanvas(ctx, kps);
+
+              const scaledKps = scaleKeypointsToCanvas(kps, {
+                sourceWidth: vw,
+                sourceHeight: vh,
+                targetWidth: canvas.width,
+                targetHeight: canvas.height,
+                fitMode: 'cover',
+              });
+
+              drawPoseOnCanvas(ctx, scaledKps, {
+                mode,
+                minScore: POSE_DRAW_MIN_SCORE,
+                maxWidth: canvas.width,
+                maxHeight: canvas.height,
+              });
 
               const check = checkFullBodyKeypoints(kps, mode, vw, vh);
 
               if (shouldLogThisTick) {
                 lastDebugLogAtRef.current = now;
-                console.log('[PoseDebug] 3. video.readyState:', video.readyState, `(${vw}x${vh})`);
+                console.log('[PoseDebug] 3. video.readyState:', video.readyState, {
+                  videoOriginal: { videoWidth: vw, videoHeight: vh },
+                  canvasDisplay: { width: canvas.width, height: canvas.height },
+                });
                 console.log(
-                  '[PoseDebug] 4. estimatePoses 결과 keypoints:',
-                  kps.map((k) => ({
+                  `[PoseDebug] 4. estimatePoses 결과 keypoints (mode=${mode}, visibleSide=${mode === 'side' ? selectVisibleSide(kps) : 'both'}):`,
+                  scaledKps.map((k) => ({
                     name: k.name,
+                    x: Math.round(k.x * 10) / 10,
+                    y: Math.round(k.y * 10) / 10,
                     score: Math.round((k.score ?? 0) * 100) / 100,
-                    x: Math.round(k.x),
-                    y: Math.round(k.y),
+                    inCanvas:
+                      k.x >= 0 && k.x <= canvas.width && k.y >= 0 && k.y <= canvas.height,
                   }))
                 );
                 console.log('[PoseDebug] 5. 자동 촬영 조건 충족 여부:', {
@@ -689,7 +771,7 @@ export default function Step4Posture({
             />
             <canvas
               ref={overlayCanvasRef}
-              className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+              className="absolute inset-0 w-full h-full pointer-events-none"
             />
           </div>
         )}
